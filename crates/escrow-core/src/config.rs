@@ -97,6 +97,12 @@ pub struct Config {
     pub indexer_start_ledger: Option<u32>,
     pub db_max_connections: u32,
     pub worker_concurrency: usize,
+    /// How often refund reminders go out, in seconds
+    pub reminder_interval_secs: u64,
+    /// How often alert conditions are checked, in seconds
+    pub alert_interval_secs: u64,
+    /// How often expired sessions, old jobs and old rate-limit windows are cleaned up, in seconds
+    pub housekeeping_interval_secs: u64,
     /// `RATE_LIMIT_STORE=postgres`: request budgets are counted in Postgres and shared by every API instance
     pub shared_rate_limits: bool,
     /// `local` (default) or `vault`: where the relayer's Ed25519 signatures come from
@@ -182,6 +188,19 @@ impl<'a> Reader<'a> {
         let v: usize = self.number(k, default);
         if v < min || v > max {
             self.errors.push(format!("{k}: must be between {min} and {max}"));
+            default
+        } else {
+            v
+        }
+    }
+    /// A whole number of seconds that must lie in `min..=max`. Zero is always refused, with its own message.
+    fn secs_between(&mut self, k: &str, default: u64, min: u64, max: u64) -> u64 {
+        let v: u64 = self.number(k, default);
+        if v == 0 {
+            self.errors.push(format!("{k}: must not be zero (use between {min} and {max} seconds)"));
+            default
+        } else if v < min || v > max {
+            self.errors.push(format!("{k}: must be between {min} and {max} seconds"));
             default
         } else {
             v
@@ -307,7 +326,8 @@ impl Config {
                 let has_approle = vault_role_id.is_some() && vault_secret_id.is_some();
                 if vault_addr.is_none() || vault_transit_key.is_none() || (!has_token && !has_approle) {
                     r.errors.push(
-                        "RELAYER_SIGNER=vault: needs VAULT_ADDR, VAULT_TRANSIT_KEY and either VAULT_TOKEN or VAULT_ROLE_ID+VAULT_SECRET_ID".into(),
+                        "RELAYER_SIGNER=vault: needs VAULT_ADDR, VAULT_TRANSIT_KEY and either VAULT_TOKEN or VAULT_ROLE_ID+VAULT_SECRET_ID"
+                            .into(),
                     );
                 }
                 if vault_role_id.is_some() != vault_secret_id.is_some() {
@@ -374,15 +394,19 @@ impl Config {
             r.errors.push("AI_PRICE_INPUT_PER_MTOK and AI_PRICE_OUTPUT_PER_MTOK: must be positive".into());
         }
 
-        let ai_max_diff_chars = bounded_usize(&mut r, "AI_MAX_DIFF_CHARS", 240_000, 10_000, 2_000_000);
-        let ai_max_pr_body_chars = bounded_usize(&mut r, "AI_MAX_PR_BODY_CHARS", 4_000, 500, 50_000);
-        let ai_max_issue_chars = bounded_usize(&mut r, "AI_MAX_ISSUE_CHARS", 8_000, 1_000, 100_000);
-        let ai_max_context_chars = bounded_usize(&mut r, "AI_MAX_CONTEXT_CHARS", 24_000, 1_000, 200_000);
+        let ai_max_diff_chars = r.bounded_usize("AI_MAX_DIFF_CHARS", 240_000, 10_000, 2_000_000);
+        let ai_max_pr_body_chars = r.bounded_usize("AI_MAX_PR_BODY_CHARS", 4_000, 500, 50_000);
+        let ai_max_issue_chars = r.bounded_usize("AI_MAX_ISSUE_CHARS", 8_000, 1_000, 100_000);
+        let ai_max_context_chars = r.bounded_usize("AI_MAX_CONTEXT_CHARS", 24_000, 1_000, 200_000);
 
         let tx_inclusion_fee_cap = r.number("TX_INCLUSION_FEE_CAP", 10_000u32);
         if tx_inclusion_fee_cap < 100 {
             r.errors.push("TX_INCLUSION_FEE_CAP: must be at least 100 stroops".into());
         }
+
+        let reminder_interval_secs = r.secs_between("REMINDER_INTERVAL_SECS", 3_600, 60, 86_400);
+        let alert_interval_secs = r.secs_between("ALERT_INTERVAL_SECS", 60, 5, 3_600);
+        let housekeeping_interval_secs = r.secs_between("HOUSEKEEPING_INTERVAL_SECS", 21_600, 60, 604_800);
 
         let cfg = Config {
             log_level: r.string("LOG_LEVEL", "info"),
@@ -428,6 +452,9 @@ impl Config {
             indexer_start_ledger: r.raw("INDEXER_START_LEDGER").and_then(|v| v.parse().ok()),
             db_max_connections: r.number("DB_MAX_CONNECTIONS", 10u32),
             worker_concurrency: r.number("WORKER_CONCURRENCY", 4usize),
+            reminder_interval_secs,
+            alert_interval_secs,
+            housekeeping_interval_secs,
             shared_rate_limits,
             relayer_signer,
             vault_addr,
@@ -624,6 +651,46 @@ mod tests {
     }
 
     #[test]
+    fn periodic_intervals_default_to_the_old_fixed_values() {
+        let c = Config::from_map(&base()).unwrap();
+        assert_eq!((c.reminder_interval_secs, c.alert_interval_secs, c.housekeeping_interval_secs), (3_600, 60, 21_600));
+    }
+
+    #[test]
+    fn periodic_intervals_can_be_tuned_within_their_bounds() {
+        let c = Config::from_map(&with(&[
+            ("REMINDER_INTERVAL_SECS", "300"),
+            ("ALERT_INTERVAL_SECS", "10"),
+            ("HOUSEKEEPING_INTERVAL_SECS", "600"),
+        ]))
+        .unwrap();
+        assert_eq!((c.reminder_interval_secs, c.alert_interval_secs, c.housekeeping_interval_secs), (300, 10, 600));
+        // the smallest and largest allowed values are accepted
+        assert!(
+            Config::from_map(&with(&[
+                ("REMINDER_INTERVAL_SECS", "60"),
+                ("ALERT_INTERVAL_SECS", "5"),
+                ("HOUSEKEEPING_INTERVAL_SECS", "604800")
+            ]))
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn periodic_intervals_refuse_zero_and_out_of_range_values() {
+        for key in ["REMINDER_INTERVAL_SECS", "ALERT_INTERVAL_SECS", "HOUSEKEEPING_INTERVAL_SECS"] {
+            let zero = Config::from_map(&with(&[(key, "0")])).unwrap_err().to_string();
+            assert!(zero.contains(key) && zero.contains("must not be zero"), "{zero}");
+            assert!(Config::from_map(&with(&[(key, "1")])).is_err(), "{key} below its minimum");
+            assert!(Config::from_map(&with(&[(key, "99999999")])).is_err(), "{key} above its maximum");
+            assert!(Config::from_map(&with(&[(key, "soon")])).is_err(), "{key} not a number");
+        }
+        // alerts may be checked every few seconds, reminders may not
+        assert!(Config::from_map(&with(&[("ALERT_INTERVAL_SECS", "5")])).is_ok());
+        assert!(Config::from_map(&with(&[("REMINDER_INTERVAL_SECS", "5")])).is_err());
+    }
+
+    #[test]
     fn helpers() {
         let c = Config::from_map(&with(&[
             ("TOKEN_XLM_CONTRACT_ID", "CXLMXLMX"),
@@ -667,5 +734,54 @@ mod tests {
     fn ai_pricing_must_be_positive() {
         let e = Config::from_map(&with(&[("AI_PRICE_INPUT_PER_MTOK", "0")])).unwrap_err().to_string();
         assert!(e.contains("must be positive"));
+    }
+
+    // ---- .env.example and the loader must agree (the file new contributors copy first) ----
+
+    /// Keys the process reads outside `Config` (in `escrowd`'s start-up code), so `.env.example` may list them.
+    const READ_OUTSIDE_CONFIG: &[&str] = &["LOG_FORMAT", "AUTO_MIGRATE"];
+
+    /// Every key `Config::from_map` reads, split by whether it must be set. Read from this file's own source, so a new
+    /// key is picked up without editing the test.
+    fn keys_read_by_the_loader() -> (std::collections::BTreeSet<String>, std::collections::BTreeSet<String>) {
+        let source = include_str!("config.rs");
+        let production = source.split("#[cfg(test)]").next().unwrap();
+        let any = Regex::new(r#"\(\s*(?:&mut r,\s*)?"([A-Z][A-Z0-9_]{2,})""#).unwrap();
+        let must_be_set = Regex::new(r#"\.(?:required|secret_min)\("([A-Z][A-Z0-9_]{2,})""#).unwrap();
+        let all = any.captures_iter(production).map(|c| c[1].to_string()).collect();
+        let required = must_be_set.captures_iter(production).map(|c| c[1].to_string()).collect();
+        (all, required)
+    }
+
+    /// Keys in `.env.example`: `(listed at all, listed uncommented)`. A line `# KEY=value` marks an optional key.
+    fn keys_in_env_example() -> (std::collections::BTreeSet<String>, std::collections::BTreeSet<String>) {
+        let line = Regex::new(r"^(#\s*)?([A-Z][A-Z0-9_]{2,})=").unwrap();
+        let (mut listed, mut active) = (std::collections::BTreeSet::new(), std::collections::BTreeSet::new());
+        for l in include_str!("../../../.env.example").lines() {
+            if let Some(c) = line.captures(l.trim_start()) {
+                listed.insert(c[2].to_string());
+                if c.get(1).is_none() {
+                    active.insert(c[2].to_string());
+                }
+            }
+        }
+        (listed, active)
+    }
+
+    #[test]
+    fn env_example_and_config_loader_agree() {
+        let (read, required) = keys_read_by_the_loader();
+        let (listed, active) = keys_in_env_example();
+        assert!(read.len() > 30 && listed.len() > 30, "the key scan found too little: {} read, {} listed", read.len(), listed.len());
+        let missing_from_example: Vec<_> = read.difference(&listed).collect();
+        let unknown_to_config: Vec<_> =
+            listed.iter().filter(|k| !read.contains(*k) && !READ_OUTSIDE_CONFIG.contains(&k.as_str())).collect();
+        let required_but_commented: Vec<_> = required.iter().filter(|k| !active.contains(*k)).collect();
+        assert!(
+            missing_from_example.is_empty() && unknown_to_config.is_empty() && required_but_commented.is_empty(),
+            ".env.example and Config disagree:\n  read by Config but missing from .env.example: {missing_from_example:?}\n  \
+             in .env.example but not read by Config: {unknown_to_config:?}\n  \
+             required by Config but commented out (a # line means optional): {required_but_commented:?}"
+        );
     }
 }

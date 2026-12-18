@@ -159,6 +159,33 @@ API         ── CORS allows ──▶ WEB_PUBLIC_URL only
 Bot comments link to ─────▶ WEB_PUBLIC_URL/fund/<id>, /me, /b/<id>
 ```
 
+## Published image
+
+Pushing a version tag builds the image and publishes it to GitHub Container Registry (`.github/workflows/release.yml`):
+
+```bash
+git tag v1.2.3 && git push origin v1.2.3
+```
+
+| | |
+|---|---|
+| Image | `ghcr.io/soroban-escrow/escrow-backend` |
+| Tags | `1.2.3` (exact), `1.2` (latest patch of that minor) and `latest`. A pre-release tag such as `v1.3.0-rc.1` publishes only `1.3.0-rc.1`. |
+| Attached | An SBOM and build provenance (BuildKit attestations) |
+| Signature | cosign, keyless, tied to the release workflow run |
+
+Pin a deployment to an exact tag, or better to its digest, so a rollback is the previous tag:
+
+```bash
+docker pull ghcr.io/soroban-escrow/escrow-backend:1.2.3
+cosign verify ghcr.io/soroban-escrow/escrow-backend:1.2.3 \
+  --certificate-identity-regexp '^https://github.com/Soroban-escrow/escrow-backend/\.github/workflows/release\.yml@' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+docker buildx imagetools inspect ghcr.io/soroban-escrow/escrow-backend:1.2.3 --format '{{ json .SBOM }}'
+```
+
+To run it with `docker-compose.yml`, replace the `build:` entry of the `app` service with `image: ghcr.io/soroban-escrow/escrow-backend:1.2.3`. The first time, make the package public in the repository's package settings, or `docker login ghcr.io` on the host.
+
 ## Updating
 
 ```bash

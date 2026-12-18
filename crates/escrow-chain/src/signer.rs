@@ -197,8 +197,8 @@ impl VaultTransitSigner {
         if out.auth.client_token.is_empty() {
             return Err(ChainError::Decode("vault approle login returned no client token".into()));
         }
-        *self.token.write().unwrap() = out.auth.client_token;
         self.note_lease(&out.auth);
+        *self.token.write().unwrap() = out.auth.client_token;
         Ok(())
     }
 
@@ -262,7 +262,8 @@ impl SignatureProvider for VaultTransitSigner {
         self.ensure_fresh_token().await?;
         let url = format!("{}/v1/transit/keys/{}", self.addr, self.key);
         let read: KeyRead = self.call(|| self.http.get(url.as_str())).await?;
-        let latest = read.keys.get(&read.latest_version.to_string()).ok_or_else(|| ChainError::Decode("vault key has no latest version".into()))?;
+        let latest =
+            read.keys.get(&read.latest_version.to_string()).ok_or_else(|| ChainError::Decode("vault key has no latest version".into()))?;
         decode_public_key(&latest.public_key)
     }
 

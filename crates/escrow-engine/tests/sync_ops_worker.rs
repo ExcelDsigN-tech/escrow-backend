@@ -417,6 +417,7 @@ fn worker(w: &World, reviews: Option<Arc<dyn ReviewRunner>>) -> Arc<WorkerDeps> 
         min_relayer_xlm: 50.0,
         grace: Duration::hours(72),
         housekeeping: Default::default(),
+        intervals: Default::default(),
     })
 }
 

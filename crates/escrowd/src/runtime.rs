@@ -18,7 +18,7 @@ use escrow_engine::{
     ports::{ReviewFailure, ReviewRunner, ReviewScheduler},
     pulls::PullDeps,
     sync::{GithubNotifier, SyncDeps, Tokens},
-    worker::{HousekeepingStats, WorkerDeps},
+    worker::{HousekeepingStats, PeriodicIntervals, WorkerDeps},
 };
 use escrow_github::{
     GithubApi, GithubClient, GithubClientConfig, GithubError, InstallationInfo, Issue, OAuthClient, Pull, PullFile, RepoInfo,
@@ -210,6 +210,11 @@ impl Runtime {
             min_relayer_xlm: self.cfg.relayer_min_xlm_alert,
             grace: Chrono::hours(72),
             housekeeping: self.housekeeping.clone(),
+            intervals: PeriodicIntervals::from_secs(
+                self.cfg.reminder_interval_secs,
+                self.cfg.alert_interval_secs,
+                self.cfg.housekeeping_interval_secs,
+            ),
         })
     }
 

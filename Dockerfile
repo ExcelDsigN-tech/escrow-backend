@@ -19,6 +19,8 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     cargo build --release --locked -p escrowd && cp target/release/escrowd /escrowd
 
 FROM debian:bookworm-slim
+# Links the GHCR package to this repository. The release workflow adds the revision and version labels.
+LABEL org.opencontainers.image.source="https://github.com/Soroban-escrow/escrow-backend"
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --system --uid 10001 --no-create-home escrow

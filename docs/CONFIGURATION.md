@@ -81,6 +81,19 @@ Needs the GitHub App **and** a key; otherwise reviews are off. It never affects 
 | Variable | Default | Notes |
 |---|---|---|
 | `WORKER_CONCURRENCY` | `4` | Jobs processed in parallel. |
+| `REMINDER_INTERVAL_SECS` | `3600` | Seconds between refund-reminder runs. Between `60` and `86400`. |
+| `ALERT_INTERVAL_SECS` | `60` | Seconds between alert checks (relayer balance, indexer lag, stuck payouts). Between `5` and `3600`. |
+| `HOUSEKEEPING_INTERVAL_SECS` | `21600` | Seconds between cleanup runs (expired sessions and challenges, finished jobs, old rate-limit windows). Between `60` and `604800`. |
+
+Zero, a non-number or a value outside the range is a start-up error. The periodic loops are reminders, alerts and housekeeping; the indexer has its own `INDEXER_INTERVAL_SECS`.
+
+### Job time limits
+
+Each job run is cut off after a limit for its kind, always below the 180 s job lease so a second worker cannot start the same job while the first is still running: webhooks 120 s, card refreshes and payout announcements 60 s, AI reviews 170 s, anything else 120 s. A job that hits its limit fails as transient (`job \`webhook\` timed out after 120s and will be retried`) and is retried with backoff like any other transient failure. The limits are fixed in `escrow_engine::worker::job_timeout`.
+
+### Keeping `.env.example` in step
+
+`.env.example` lists every variable the loader reads. A line starting with `# KEY=` marks an optional variable, with its default; lines without `#` are the ones you must set. `cargo test -p escrow-core` fails and names the differences if a key is missing from the file, if the file lists a key nothing reads, or if a required key is commented out. A variable read outside `Config` (for example `LOG_FORMAT`) goes in `READ_OUTSIDE_CONFIG` in `crates/escrow-core/src/config.rs`.
 
 ## Mainnet differences, in one place
 

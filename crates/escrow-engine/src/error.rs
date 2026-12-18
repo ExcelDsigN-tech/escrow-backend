@@ -15,6 +15,9 @@ pub enum EngineError {
     Payout(#[from] PayoutError),
     #[error("bad webhook payload: {0}")]
     Payload(String),
+    /// The job ran past the limit for its kind (see `worker::job_timeout`) and was cut off.
+    #[error("job `{kind}` timed out after {limit:?} and will be retried")]
+    TimedOut { kind: String, limit: std::time::Duration },
     #[error("{0}")]
     Other(String),
 }
@@ -31,7 +34,7 @@ impl EngineError {
     /// Worth retrying later. A bad payload or a permission failure will fail the same way next time.
     pub fn is_transient(&self) -> bool {
         match self {
-            Self::Db(_) => true,
+            Self::Db(_) | Self::TimedOut { .. } => true,
             Self::Github(e) => e.is_transient(),
             Self::Chain(e) => e.is_transient(),
             Self::Payout(PayoutError::Db(_) | PayoutError::Transient(_)) => true,

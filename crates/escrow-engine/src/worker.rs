@@ -17,6 +17,7 @@ use escrow_chain::{ChainReader, ReleaseSigner};
 use escrow_db::{Db, Job, jobs, sessions, webhooks};
 use std::{
     fmt::Display,
+    future::Future,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering::Relaxed},
@@ -41,6 +42,33 @@ pub struct WorkerDeps {
     pub grace: ChronoDuration,
     /// Rows each housekeeping step has removed, and how often it failed. Shared with the `/metrics` endpoint.
     pub housekeeping: Arc<HousekeepingStats>,
+    /// How often the periodic loops run.
+    pub intervals: PeriodicIntervals,
+}
+
+/// How often each periodic loop runs. The defaults are the values the loops used before they were configurable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PeriodicIntervals {
+    pub reminders: Duration,
+    pub alerts: Duration,
+    pub housekeeping: Duration,
+}
+
+impl PeriodicIntervals {
+    /// From whole seconds. A zero is raised to one second, because a zero-length timer interval panics.
+    pub fn from_secs(reminders: u64, alerts: u64, housekeeping: u64) -> Self {
+        Self {
+            reminders: Duration::from_secs(reminders.max(1)),
+            alerts: Duration::from_secs(alerts.max(1)),
+            housekeeping: Duration::from_secs(housekeeping.max(1)),
+        }
+    }
+}
+
+impl Default for PeriodicIntervals {
+    fn default() -> Self {
+        Self::from_secs(3600, 60, 6 * 3600)
+    }
 }
 
 /// One cleanup step of the six-hourly housekeeping run.
@@ -130,6 +158,41 @@ fn payload_i64(job: &Job, key: &str) -> Result<i64, EngineError> {
     job.payload.get(key).and_then(|v| v.as_i64()).ok_or_else(|| EngineError::Payload(format!("job {} has no `{key}`", job.id)))
 }
 
+const WEBHOOK_TIMEOUT_SECS: u64 = 120;
+const GITHUB_SYNC_TIMEOUT_SECS: u64 = 60;
+/// Above the default `AI_TIMEOUT_SECS` (120), so the reviewer's own timeout fires first and gives the better error.
+const REVIEW_TIMEOUT_SECS: u64 = 170;
+const DEFAULT_JOB_TIMEOUT_SECS: u64 = 120;
+// Every limit stays under the lease, so a job is cut off before its lease can expire and a second worker can start it again.
+const _: () = {
+    assert!(WEBHOOK_TIMEOUT_SECS < LEASE_SECS as u64);
+    assert!(GITHUB_SYNC_TIMEOUT_SECS < LEASE_SECS as u64);
+    assert!(REVIEW_TIMEOUT_SECS < LEASE_SECS as u64);
+    assert!(DEFAULT_JOB_TIMEOUT_SECS < LEASE_SECS as u64);
+};
+
+/// The longest one run of a job of this kind may take.
+pub fn job_timeout(kind: &str) -> Duration {
+    Duration::from_secs(match kind {
+        kinds::WEBHOOK => WEBHOOK_TIMEOUT_SECS,
+        kinds::CARD_REFRESH | kinds::PAYOUT_ANNOUNCE => GITHUB_SYNC_TIMEOUT_SECS,
+        kinds::REVIEW => REVIEW_TIMEOUT_SECS,
+        _ => DEFAULT_JOB_TIMEOUT_SECS,
+    })
+}
+
+/// Runs a job's future for at most `limit`. If it is still running then, it is dropped and the result is a transient
+/// [`EngineError::TimedOut`], so the job is retried with backoff like any other transient failure.
+pub async fn with_job_timeout<F>(kind: &str, limit: Duration, run: F) -> Result<String, EngineError>
+where
+    F: Future<Output = Result<String, EngineError>>,
+{
+    match tokio::time::timeout(limit, run).await {
+        Ok(result) => result,
+        Err(_) => Err(EngineError::TimedOut { kind: kind.to_string(), limit }),
+    }
+}
+
 /// Runs one job. The returned label is for logs.
 pub async fn handle_job(w: &WorkerDeps, job: &Job) -> Result<String, EngineError> {
     match job.kind.as_str() {
@@ -205,7 +268,7 @@ pub async fn run_queue(w: Arc<WorkerDeps>, stop: CancellationToken, concurrency:
 
 async fn run_one(w: &WorkerDeps, job: &Job, worker: usize) {
     let pool = &w.db.pool;
-    match handle_job(w, job).await {
+    match with_job_timeout(&job.kind, job_timeout(&job.kind), handle_job(w, job)).await {
         Ok(label) => {
             tracing::info!(worker, job = job.id, kind = %job.kind, %label, "job done");
             if let Err(e) = jobs::complete(pool, job.id).await {
@@ -232,11 +295,11 @@ async fn run_one(w: &WorkerDeps, job: &Job, worker: usize) {
     }
 }
 
-/// Hourly reminders, per-minute alerts, daily housekeeping.
+/// Refund reminders, alert checks and housekeeping, each on its interval from [`PeriodicIntervals`].
 pub async fn run_periodic(w: Arc<WorkerDeps>, stop: CancellationToken) {
-    let mut reminders = tokio::time::interval(Duration::from_secs(3600));
-    let mut alerts = tokio::time::interval(Duration::from_secs(60));
-    let mut housekeeping = tokio::time::interval(Duration::from_secs(6 * 3600));
+    let mut reminders = tokio::time::interval(w.intervals.reminders);
+    let mut alerts = tokio::time::interval(w.intervals.alerts);
+    let mut housekeeping = tokio::time::interval(w.intervals.housekeeping);
     loop {
         tokio::select! {
             _ = stop.cancelled() => break,
@@ -310,5 +373,49 @@ mod tests {
         for (i, step) in HousekeepingStep::ALL.into_iter().enumerate() {
             assert_eq!(step.index(), i);
         }
+    }
+
+    #[tokio::test]
+    async fn a_job_that_never_returns_times_out_as_a_transient_failure() {
+        let hang = std::future::pending::<Result<String, EngineError>>();
+        let err = with_job_timeout("webhook", Duration::from_millis(20), hang).await.unwrap_err();
+        assert!(err.is_transient(), "a timeout must be retried");
+        let text = err.to_string();
+        assert!(text.contains("webhook") && text.contains("timed out after 20ms"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn a_job_inside_its_limit_keeps_its_own_result() {
+        let ok = with_job_timeout("card_refresh", Duration::from_secs(5), async { Ok::<_, EngineError>("done".to_string()) }).await;
+        assert_eq!(ok.unwrap(), "done");
+        let failed =
+            with_job_timeout("card_refresh", Duration::from_secs(5), async { Err::<String, _>(EngineError::Payload("bad".into())) }).await;
+        let e = failed.unwrap_err();
+        assert!(!e.is_transient(), "a permanent failure is not turned into a retry");
+    }
+
+    #[test]
+    fn every_job_kind_has_a_limit_below_the_lease() {
+        let lease = Duration::from_secs(LEASE_SECS as u64);
+        for kind in [kinds::WEBHOOK, kinds::CARD_REFRESH, kinds::PAYOUT_ANNOUNCE, kinds::REVIEW, "something_new"] {
+            let limit = job_timeout(kind);
+            assert!(limit > Duration::ZERO && limit < lease, "{kind}: {limit:?}");
+        }
+        assert!(job_timeout(kinds::REVIEW) > job_timeout(kinds::CARD_REFRESH));
+    }
+
+    #[test]
+    fn periodic_intervals_default_to_the_old_fixed_values_and_never_hit_zero() {
+        let d = PeriodicIntervals::default();
+        assert_eq!(
+            (d.reminders, d.alerts, d.housekeeping),
+            (Duration::from_secs(3600), Duration::from_secs(60), Duration::from_secs(21_600))
+        );
+        let zero = PeriodicIntervals::from_secs(0, 0, 0);
+        assert!(
+            zero.reminders >= Duration::from_secs(1)
+                && zero.alerts >= Duration::from_secs(1)
+                && zero.housekeeping >= Duration::from_secs(1)
+        );
     }
 }
